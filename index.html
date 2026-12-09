@@ -1,0 +1,93 @@
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow"><title>Private library</title>
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="manifest" href="manifest.webmanifest">
+<meta name="theme-color" content="#f1e7d0">
+<style>
+body{margin:0;min-height:100vh;display:flex;align-items:center;justify-content:center;background:#f1e7d0;color:#2f2619;font:17px/1.6 system-ui,sans-serif}
+main{width:min(22rem,90vw)}
+h1{font:500 34px/1.2 Georgia,serif;margin:0 0 .6em}
+label{display:block;margin-bottom:6px}
+input,button{box-sizing:border-box;width:100%;font:inherit;padding:11px 14px;border-radius:8px}
+input{border:1px solid #8a7a55;background:#fbf5e6;color:inherit;margin-bottom:12px}
+button{border:2px solid #8a4b12;background:#8a4b12;color:#fff;font-weight:600;cursor:pointer}
+:focus-visible{outline:3px solid #2f2619;outline-offset:2px}
+p{min-height:1.6em}
+</style></head>
+<body><main>
+<h1>Private library</h1>
+<form id="form">
+<label for="pw">Password</label>
+<input id="pw" type="password" autocomplete="current-password" required>
+<button>Open</button>
+</form>
+<p id="msg" role="status"></p>
+<button type="button" id="install" hidden>Install as an app</button>
+</main>
+<script>
+(function () {
+  var msg = document.getElementById("msg"), form = document.getElementById("form");
+  function store(mode, run) {
+    return new Promise(function (res, rej) {
+      var open = indexedDB.open("trail-library", 1);
+      open.onupgradeneeded = function () { open.result.createObjectStore("k"); };
+      open.onerror = function () { rej(open.error); };
+      open.onsuccess = function () {
+        var tx = open.result.transaction("k", mode), req = run(tx.objectStore("k"));
+        tx.oncomplete = function () { res(req.result); };
+        tx.onerror = function () { rej(tx.error); };
+      };
+    });
+  }
+  function ready() {
+    return navigator.serviceWorker.register("sw.js").then(function () { return navigator.serviceWorker.ready; }).then(function () {
+      if (navigator.serviceWorker.controller) return;
+      return new Promise(function (res) { navigator.serviceWorker.addEventListener("controllerchange", res, { once: true }); });
+    });
+  }
+  function bytes(b64) { return Uint8Array.from(atob(b64), function (c) { return c.charCodeAt(0); }); }
+  async function name(salt, rel) {
+    var h = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(salt + "|" + rel));
+    return Array.from(new Uint8Array(h)).map(function (x) { return x.toString(16).padStart(2, "0"); }).join("").slice(0, 32) + ".bin";
+  }
+  async function opens(key, m) {
+    var buf = await (await fetch("vault/" + await name(m.salt, "index.html"), { cache: "no-cache" })).arrayBuffer();
+    await crypto.subtle.decrypt({ name: "AES-GCM", iv: buf.slice(0, 12) }, key, buf.slice(12));
+  }
+  async function manifest() { return (await fetch("vault/manifest.json", { cache: "no-cache" })).json(); }
+
+  var install = document.getElementById("install"), offer;
+  addEventListener("beforeinstallprompt", function (e) { e.preventDefault(); offer = e; install.hidden = false; });
+  install.onclick = function () { offer.prompt(); install.hidden = true; };
+
+  if (!("serviceWorker" in navigator)) { msg.textContent = "This browser cannot open the library. Try Chrome, Edge or Safari, not a private window."; return; }
+
+  // already unlocked on this device? "?lock" forgets it
+  (async function () {
+    if (location.search === "?lock") { await store("readwrite", function (s) { return s.delete("key"); }); return; }
+    var saved = await store("readonly", function (s) { return s.get("key"); });
+    if (!saved) return;
+    var m = await manifest();
+    if (saved.salt !== m.salt) return;
+    await ready();
+    location.replace("app/index.html");
+  })().catch(function () {});
+
+  form.addEventListener("submit", async function (e) {
+    e.preventDefault();
+    msg.textContent = "Opening…";
+    try {
+      var m = await manifest();
+      var base = await crypto.subtle.importKey("raw", new TextEncoder().encode(document.getElementById("pw").value.trim()), "PBKDF2", false, ["deriveKey"]);
+      var key = await crypto.subtle.deriveKey({ name: "PBKDF2", salt: bytes(m.salt), iterations: m.iter, hash: "SHA-256" }, base, { name: "AES-GCM", length: 256 }, false, ["decrypt"]);
+      try { await opens(key, m); } catch (x) { msg.textContent = "That password did not open it. Try again."; return; }
+      await store("readwrite", function (s) { return s.put({ key: key, salt: m.salt }, "key"); });
+      await ready();
+      location.href = "app/index.html";
+    } catch (x) { msg.textContent = "Could not load the library. Check your connection and try again."; }
+  });
+})();
+</script>
+</body></html>
